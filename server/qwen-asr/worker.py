@@ -19,6 +19,9 @@ from pydantic import BaseModel, Field, StringConstraints
 MODEL_NAME = "Qwen/Qwen3-ASR-0.6B"
 MODEL_PATH = "/opt/qwen-asr/model"
 MODEL_REVISION = "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
+ALIGNER_MODEL_NAME = "Qwen/Qwen3-ForcedAligner-0.6B"
+ALIGNER_MODEL_PATH = "/opt/qwen-asr/forced-aligner"
+ALIGNER_MODEL_REVISION = "c7cbfc2048c462b0d63a45797104fc9db3ad62b7"
 STATE_DIR = "/home/waas/qwen-asr"
 MAX_AUDIO_BYTES = 32 * 1024 * 1024
 MAX_INPUTS = 128
@@ -120,29 +123,111 @@ def audio_duration(path):
     return (1000 * audio.frames + audio.samplerate // 2) // audio.samplerate
 
 
+def normalize_timestamps(items, duration_ms=None, tick_ms=80):
+    if not items:
+        return []
+    stamps = []
+    texts = []
+    for item in items:
+        text = str(getattr(item, "text", "") or "")
+        if not text:
+            continue
+        start = max(0.0, float(getattr(item, "start_time", 0.0)) * 1000.0)
+        end = max(start, float(getattr(item, "end_time", start / 1000.0)) * 1000.0)
+        texts.append(text)
+        stamps.append([start, end])
+    # Several characters may share the same 80 ms prediction bin. Split only
+    # the touching bin of a measured neighbor, never the pause between words.
+    index = 0
+    while index < len(stamps):
+        start, end = stamps[index]
+        if end != start:
+            index += 1
+            continue
+        stop = index + 1
+        while stop < len(stamps) and stamps[stop] == [start, start]:
+            stop += 1
+        count = stop - index
+        if stop < len(stamps) and stamps[stop][0] == start and stamps[stop][1] > start:
+            width = min(tick_ms, stamps[stop][1] - start) / (count + 1)
+            stamps[stop][0] += count * width
+        elif index and stamps[index - 1][1] == start and stamps[index - 1][0] < start:
+            width = min(tick_ms, start - stamps[index - 1][0]) / (count + 1)
+            start -= count * width
+            stamps[index - 1][1] = start
+        else:
+            index = stop
+            continue
+        for offset in range(count):
+            stamps[index + offset] = [start + offset * width, start + (offset + 1) * width]
+        index = stop
+    limit = float(duration_ms) if duration_ms is not None and duration_ms > 0 else None
+    words = []
+    for text, (start, end) in zip(texts, stamps):
+        s_ms = max(0, int(round(start)))
+        e_ms = max(s_ms, int(round(end)))
+        if limit is not None:
+            s_ms = min(s_ms, int(limit))
+            e_ms = min(max(s_ms, e_ms), int(limit))
+        words.append({"text": text, "startMs": s_ms, "endMs": e_ms})
+    return words
+
+
 def load_model():
     import torch
     from qwen_asr import Qwen3ASRModel
 
     if not torch.cuda.is_available():
         raise RuntimeError("Qwen ASR worker requires a CUDA GPU")
-    model = Qwen3ASRModel.from_pretrained(
-        os.environ.get("QWEN_ASR_MODEL_PATH", MODEL_PATH),
-        dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16,
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    aligner_path = os.environ.get("QWEN_ASR_ALIGNER_PATH", ALIGNER_MODEL_PATH)
+    use_aligner = (
+        os.environ.get("QWEN_ASR_DISABLE_ALIGNER") != "1"
+        and (Path(aligner_path) / "model.safetensors").is_file()
+    )
+    kwargs = dict(
+        dtype=dtype,
         device_map="cuda:0",
         max_inference_batch_size=max(1, int(os.environ.get("QWEN_ASR_MAX_BATCH_SIZE", "16"))),
         max_new_tokens=512,
     )
+    if use_aligner:
+        kwargs["forced_aligner"] = aligner_path
+        kwargs["forced_aligner_kwargs"] = dict(dtype=dtype, device_map="cuda:0")
+        LOG.info("Loading Qwen3-ASR with forced aligner from %s", aligner_path)
+    else:
+        LOG.warning("Forced aligner weights not found at %s; running text-only ASR", aligner_path)
+    model = Qwen3ASRModel.from_pretrained(
+        os.environ.get("QWEN_ASR_MODEL_PATH", MODEL_PATH),
+        **kwargs,
+    )
 
     def transcribe(paths, language):
+        lang = None if language == "Auto" else language
+        audio_list = [str(path) for path in paths]
+        if use_aligner:
+            try:
+                results = model.transcribe(
+                    audio=audio_list,
+                    language=lang,
+                    return_time_stamps=True,
+                )
+                return [
+                    {
+                        "text": result.text,
+                        "aligned": True,
+                        "words": normalize_timestamps(getattr(result, "time_stamps", None)),
+                    }
+                    for result in results
+                ]
+            except Exception:
+                LOG.exception("Forced alignment batch failed; falling back to text-only ASR")
         return [
-            result.text
-            for result in model.transcribe(
-                audio=[str(path) for path in paths],
-                language=None if language == "Auto" else language,
-            )
+            {"text": result.text, "aligned": False}
+            for result in model.transcribe(audio=audio_list, language=lang)
         ]
 
+    transcribe.aligner_enabled = use_aligner
     return transcribe
 
 
@@ -160,6 +245,7 @@ def create_app(*, load=load_model, root=None, token=None):
             for job_id in jobs.pending():
                 app.state.queue.put_nowait(job_id)
             transcribe = await asyncio.to_thread(load)
+            app.state.aligner_enabled = bool(getattr(transcribe, "aligner_enabled", False))
             execution = asyncio.create_task(run_jobs(app.state, transcribe))
             try:
                 yield
@@ -179,7 +265,13 @@ def create_app(*, load=load_model, root=None, token=None):
 
     @app.get("/health")
     async def health():
-        return {"ready": True, "model": MODEL_NAME, "revision": MODEL_REVISION}
+        return {
+            "ready": True,
+            "model": MODEL_NAME,
+            "revision": MODEL_REVISION,
+            "aligner": ALIGNER_MODEL_NAME if getattr(app.state, "aligner_enabled", False) else None,
+            "alignerRevision": ALIGNER_MODEL_REVISION if getattr(app.state, "aligner_enabled", False) else None,
+        }
 
     @app.post("/v1/jobs")
     async def create(job: CreateJob, authorization: Auth = None):
@@ -262,13 +354,26 @@ async def run_jobs(state, transcribe):
             texts = await asyncio.to_thread(transcribe, audio, job.language)
             if len(texts) != len(audio):
                 raise RuntimeError("Qwen ASR returned the wrong number of transcripts")
-            reply.update(
-                status="succeeded",
-                results=[
-                    {"id": spec.id, "text": text, "durationMs": duration}
-                    for spec, text, duration in zip(job.inputs, texts, durations)
-                ],
-            )
+            results = []
+            for spec, item, duration in zip(job.inputs, texts, durations):
+                if isinstance(item, dict):
+                    entry = {"id": spec.id, "text": str(item.get("text", "")), "durationMs": duration}
+                    if item.get("aligned") is True:
+                        entry["aligned"] = True
+                        raw_words = item.get("words") or []
+                        entry["words"] = [
+                            {
+                                "text": str(w["text"]),
+                                "startMs": min(max(0, int(w["startMs"])), duration),
+                                "endMs": min(max(int(w["startMs"]), int(w["endMs"])), duration),
+                            }
+                            for w in raw_words
+                            if isinstance(w, dict) and w.get("text")
+                        ]
+                    results.append(entry)
+                else:
+                    results.append({"id": spec.id, "text": str(item), "durationMs": duration})
+            reply.update(status="succeeded", results=results)
         except Exception:
             LOG.exception("Qwen ASR job %s failed", job_id)
             reply.update(

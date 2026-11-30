@@ -31,7 +31,14 @@ fi
 cd "$prefix"
 "$python" - <<'PY'
 from huggingface_hub import snapshot_download
-from worker import MODEL_NAME, MODEL_PATH, MODEL_REVISION
+from worker import (
+    ALIGNER_MODEL_NAME,
+    ALIGNER_MODEL_PATH,
+    ALIGNER_MODEL_REVISION,
+    MODEL_NAME,
+    MODEL_PATH,
+    MODEL_REVISION,
+)
 
 import os
 from pathlib import Path
@@ -41,6 +48,13 @@ if os.environ.get("QWEN_ASR_PREFETCH_MODEL") != "1" and not (Path(MODEL_PATH) / 
         MODEL_NAME,
         revision=MODEL_REVISION,
         local_dir=MODEL_PATH,
+        ignore_patterns=["*.md", "*.png", ".gitattributes"],
+    )
+if os.environ.get("QWEN_ASR_PREFETCH_MODEL") != "1" and not (Path(ALIGNER_MODEL_PATH) / "model.safetensors").is_file():
+    snapshot_download(
+        ALIGNER_MODEL_NAME,
+        revision=ALIGNER_MODEL_REVISION,
+        local_dir=ALIGNER_MODEL_PATH,
         ignore_patterns=["*.md", "*.png", ".gitattributes"],
     )
 PY

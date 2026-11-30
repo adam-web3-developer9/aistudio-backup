@@ -40,7 +40,17 @@ it('uses one slot per worker and resumes the same submission after an uncertain 
           if (loseStart) { loseStart = false; throw new Error('response lost'); }
           return Response.json({ id, status: 'running' });
         }
-        return Response.json({ id, status: 'succeeded', results: [{ id: 'shot-04', text: '那我花九千请你俩做什么', durationMs: 14_048 }] });
+        return Response.json({
+          id,
+          status: 'succeeded',
+          results: [{
+            id: 'shot-04',
+            text: '那我花九千请你俩做什么',
+            durationMs: 14_048,
+            aligned: true,
+            words: [{ text: '那', startMs: 120, endMs: 240 }, { text: '我', startMs: 240, endMs: 360 }],
+          }],
+        });
       }
     }
   }) as typeof globalThis.fetch;
@@ -74,7 +84,14 @@ it('uses one slot per worker and resumes the same submission after an uncertain 
   await service.step();
   expect(service.findRequest(input.requestKey)).toMatchObject({
     id: first.id, stage: 'succeeded', billing: { unit: 'second', requestedSeconds: 15 },
-    result: { transcripts: [{ id: 'shot-04', text: '那我花九千请你俩做什么' }] },
+    result: {
+      transcripts: [{
+        id: 'shot-04',
+        text: '那我花九千请你俩做什么',
+        aligned: true,
+        words: [{ text: '那', startMs: 120, endMs: 240 }, { text: '我', startMs: 240, endMs: 360 }],
+      }],
+    },
   });
   expect(service.find(first.id).upload).toBeUndefined();
   expect(creates).toEqual([first.id, second.id, third.id]);

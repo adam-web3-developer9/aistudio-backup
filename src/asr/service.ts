@@ -28,7 +28,18 @@ type Stage = 'queued' | 'preparing' | 'awaiting_upload' | 'submitting' | 'runnin
 type Row = { id: string; request_key: string; input: string; stage: Stage; worker: string | null; endpoint: string | null; token: string | null;
   created_at: number; updated_at: number; upload_deadline: number | null; result: string | null;
   error_code: string | null; error_message: string | null; worker_timing: string | null };
-const transcriptSchema = z.object({ id: z.string(), text: z.string(), durationMs: z.number().int().nonnegative().optional() });
+const timedWordSchema = z.object({
+  text: z.string(),
+  startMs: z.number().int().nonnegative(),
+  endMs: z.number().int().nonnegative(),
+});
+const transcriptSchema = z.object({
+  id: z.string(),
+  text: z.string(),
+  durationMs: z.number().int().nonnegative().optional(),
+  aligned: z.boolean().optional(),
+  words: z.array(timedWordSchema).optional(),
+});
 const workerSchema = z.object({
   id: z.string(),
   status: z.enum(['awaiting_upload', 'queued', 'running', 'succeeded', 'failed']),

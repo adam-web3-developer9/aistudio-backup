@@ -89,6 +89,56 @@ class JobsTest(unittest.TestCase):
                 self.assertEqual(c.post("/v1/jobs", json=job, headers=control).json()["uploadToken"], first["uploadToken"])
                 self.assertEqual(calls, ["Chinese"])
 
+    def test_aligned_words_and_bin_splitting(self):
+        from types import SimpleNamespace
+        from worker import normalize_timestamps
+
+        items = [
+            SimpleNamespace(text="你", start_time=0.10, end_time=0.10),
+            SimpleNamespace(text="好", start_time=0.10, end_time=0.22),
+            SimpleNamespace(text="吗", start_time=0.40, end_time=0.52),
+        ]
+        words = normalize_timestamps(items, duration_ms=500)
+        self.assertEqual(len(words), 3)
+        self.assertEqual(words[0]["text"], "你")
+        self.assertGreater(words[0]["endMs"], words[0]["startMs"])
+        self.assertEqual(words[0]["endMs"], words[1]["startMs"])
+        self.assertEqual(words[2]["endMs"], 500)
+
+        payload = wav()
+        digest = hashlib.sha256(payload).hexdigest()
+        job = {"id": "aligned-1", "inputs": [{"id": "a", "sha256": digest, "size": len(payload), "durationMs": 500}]}
+
+        def model(paths, language):
+            return [{"text": "你好", "aligned": True, "words": [{"text": "你", "startMs": 100, "endMs": 200}, {"text": "好", "startMs": 200, "endMs": 600}]}]
+
+        model.aligner_enabled = True
+        control = {"Authorization": "Bearer internal"}
+        with tempfile.TemporaryDirectory() as tmp:
+            app = create_app(load=lambda: model, root=tmp, token="internal")
+            with TestClient(app) as c:
+                health = c.get("/health").json()
+                self.assertEqual(health["aligner"], "Qwen/Qwen3-ForcedAligner-0.6B")
+                first = c.post("/v1/jobs", json=job, headers=control).json()
+                upload = {"Authorization": "Bearer " + first["uploadToken"]}
+                self.assertEqual(c.put("/v1/jobs/aligned-1/audio/a", headers=upload, content=payload).status_code, 200)
+                self.assertEqual(c.post("/v1/jobs/aligned-1/start", headers=control).status_code, 200)
+                for _ in range(60):
+                    reply = c.get("/v1/jobs/aligned-1", headers=control).json()
+                    if reply["status"] == "succeeded":
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(reply["results"], [{
+                    "id": "a",
+                    "text": "你好",
+                    "durationMs": 500,
+                    "aligned": True,
+                    "words": [
+                        {"text": "你", "startMs": 100, "endMs": 200},
+                        {"text": "好", "startMs": 200, "endMs": 500},
+                    ],
+                }])
+
 
 if __name__ == "__main__":
     unittest.main()
