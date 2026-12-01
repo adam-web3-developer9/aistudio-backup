@@ -28,12 +28,13 @@ export function assertVideoGatewayProxyConfiguration(enabled: boolean, proxyUrl?
 }
 
 /** Check the route before authentication so other legacy administration APIs stay absent. */
-export function assertVideoGatewayRequest(request: FastifyRequest, enabled: boolean, apiKey?: string, asrEnabled = false): void {
+export function assertVideoGatewayRequest(request: FastifyRequest, enabled: boolean, apiKey?: string, asrEnabled = false, storageEnabled = false): void {
   const pathname = request.url.split('?')[0]!;
   const uploadIntentPath = /^\/v1\/upload-intents\/[A-Za-z0-9_-]{1,200}$/.test(pathname);
   const intentAction = /^\/v1\/upload-intents\/[A-Za-z0-9_-]{1,200}\/(complete|finalize|manifest|manifest-stream|status|items|diagnostics)$/.exec(pathname)?.[1];
   const comfyAction = /^\/v1\/jobs\/(job_gateway_comfy_[A-Za-z0-9_-]{1,170})\/(result|cancel|reconcile|retry|inputs|collected|events)$/.exec(pathname)?.[2];
   const allowed = (asrEnabled && isAsrGatewayRoute(request.method, pathname))
+    || (storageEnabled && isStorageGatewayRoute(request.method, pathname))
     || request.method === 'POST' && (pathname === '/v1/assets' || pathname === '/v1/jobs'
       || pathname === '/v1/upload-intents' || pathname === '/v1/upload-intents/staged' || intentAction === 'complete' || intentAction === 'finalize' || comfyAction === 'cancel' || comfyAction === 'reconcile' || comfyAction === 'retry' || comfyAction === 'inputs' || comfyAction === 'collected')
     || request.method === 'PUT' && (intentAction === 'manifest' || intentAction === 'manifest-stream')
@@ -163,3 +164,4 @@ export function projectGatewayJob(job: JobRecord) {
   };
 }
 import { isAsrGatewayRoute } from '../asr/routes.js';
+import { isStorageGatewayRoute } from '../storage/routes.js';
