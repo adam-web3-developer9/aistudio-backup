@@ -296,4 +296,79 @@ describe('StudioStorageService', () => {
     await app.close();
     db.close();
   });
+
+  it('routes cn and ap regions to separate buckets and isolates dedupe by region', async () => {
+    const db = new Database(':memory:');
+    const cnStorage = new MemoryTosStorage();
+    const apStorage = new MemoryTosStorage();
+    apStorage.publicUrl = (key: string) => `https://ap-bucket.tos-ap-southeast-1.volces.com/${key}`;
+    const service = new StudioStorageService(db, {
+      regions: {
+        cn: { storage: cnStorage, keyPrefix: 'studio-storage' },
+        ap: { storage: apStorage, keyPrefix: 'studio-storage' },
+      },
+      clock: () => Date.parse('2026-12-01T00:00:00.000Z'),
+    });
+    const app = Fastify();
+    app.addHook('onRequest', async (request, reply) => {
+      try {
+        assertVideoGatewayRequest(request, true, apiKey, false, true);
+      } catch (error: any) {
+        return reply.code(error.statusCode ?? 401).send({ error: { code: error.code, message: error.message } });
+      }
+    });
+    registerStorageRoutes(app, service);
+
+    const regionsRes = await app.inject({
+      method: 'GET',
+      url: '/v1/storage/regions',
+      headers: { 'x-api-key': apiKey },
+    });
+    expect(regionsRes.statusCode).toBe(200);
+    expect(regionsRes.json()).toEqual({ regions: ['cn', 'ap'], defaultRegion: 'cn' });
+
+    const cnCreate = await app.inject({
+      method: 'POST',
+      url: '/v1/storage/uploads',
+      headers: { 'x-api-key': apiKey },
+      payload: { requestKey: 'r-cn', ownerKey: 'u:1', region: 'cn', purpose: 'reference', retentionDays: 7, sha256: sha, size: 1024, mime: 'image/png', filename: 'x.png' },
+    });
+    expect(cnCreate.statusCode).toBe(201);
+    const cnObj = cnCreate.json();
+    expect(cnObj.region).toBe('cn');
+    expect(cnObj.url).toContain('bucket.tos-cn-beijing.volces.com');
+    cnStorage.objects.set(cnObj.objectKey, { size: 1024, sha256: sha });
+    await app.inject({ method: 'POST', url: `/v1/storage/uploads/${cnObj.id}/complete`, headers: { 'x-api-key': apiKey }, payload: { ownerKey: 'u:1' } });
+
+    // Same file uploaded to 'ap' must NOT reuse 'cn' object; it must upload to apStorage.
+    const apCreate = await app.inject({
+      method: 'POST',
+      url: '/v1/storage/uploads',
+      headers: { 'x-api-key': apiKey },
+      payload: { requestKey: 'r-ap', ownerKey: 'u:1', region: 'ap', purpose: 'reference', retentionDays: 7, sha256: sha, size: 1024, mime: 'image/png', filename: 'x.png' },
+    });
+    expect(apCreate.statusCode).toBe(201);
+    const apObj = apCreate.json();
+    expect(apObj.region).toBe('ap');
+    expect(apObj.reused).toBe(false);
+    expect(apObj.url).toContain('ap-bucket.tos-ap-southeast-1.volces.com');
+    apStorage.objects.set(apObj.objectKey, { size: 1024, sha256: sha });
+    const apComplete = await app.inject({ method: 'POST', url: `/v1/storage/uploads/${apObj.id}/complete`, headers: { 'x-api-key': apiKey }, payload: { ownerKey: 'u:1' } });
+    expect(apComplete.json().status).toBe('active');
+
+    // Renewing ap object hits apStorage.copyInPlace, not cnStorage.
+    const apRenew = await app.inject({
+      method: 'POST',
+      url: '/v1/storage/objects/renew',
+      headers: { 'x-api-key': apiKey },
+      payload: { requestKey: 'renew-ap', ownerKey: 'u:1', region: 'ap', objectKey: apObj.objectKey, retentionDays: 7 },
+    });
+    expect(apRenew.statusCode).toBe(200);
+    expect(apRenew.json().region).toBe('ap');
+    expect(apStorage.copyCount).toBe(1);
+    expect(cnStorage.copyCount).toBe(0);
+
+    await app.close();
+    db.close();
+  });
 });

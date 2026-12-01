@@ -9,6 +9,7 @@ import {
   renewObjectSchema,
   signPartsSchema,
   storageOwnerKeySchema,
+  storageRegionSchema,
   storageRequestKeySchema,
   StudioStorageService,
 } from './service.js';
@@ -27,7 +28,11 @@ export function isStorageGatewayRoute(method: string, path: string): boolean {
     );
   }
   if (method === 'GET') {
-    return new RegExp(`^${uploadIdPattern}$`).test(path) || lookupByKeyPattern.test(path);
+    return (
+      path === '/v1/storage/regions' ||
+      new RegExp(`^${uploadIdPattern}$`).test(path) ||
+      lookupByKeyPattern.test(path)
+    );
   }
   return false;
 }
@@ -68,11 +73,16 @@ function parseOrThrow<T>(schema: z.ZodType<T>, value: unknown): T {
 const inspectObjectSchema = z
   .object({
     ownerKey: storageOwnerKeySchema,
+    region: storageRegionSchema.optional(),
     objectKey: z.string().trim().min(1).max(1024),
   })
   .strict();
 
 export function registerStorageRoutes(app: FastifyInstance, service: StudioStorageService): void {
+  app.get('/v1/storage/regions', (_request, reply) =>
+    replyAsync(reply, async () => ({ statusCode: 200, body: service.availableRegions() })),
+  );
+
   app.post('/v1/storage/objects/lookup', (request, reply) =>
     replyAsync(reply, async () => {
       const input = parseOrThrow(lookupObjectSchema, request.body);
@@ -84,7 +94,7 @@ export function registerStorageRoutes(app: FastifyInstance, service: StudioStora
   app.post('/v1/storage/objects/inspect', (request, reply) =>
     replyAsync(reply, async () => {
       const input = parseOrThrow(inspectObjectSchema, request.body);
-      const object = await service.inspectObjectForRenew(input.ownerKey, input.objectKey);
+      const object = await service.inspectObjectForRenew(input.ownerKey, input.objectKey, input.region);
       return { statusCode: 200, body: object };
     }),
   );

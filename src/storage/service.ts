@@ -13,6 +13,8 @@ import {
 export const STORAGE_RETENTION_DAYS = [7, 15, 30] as const;
 export type StorageRetentionDays = (typeof STORAGE_RETENTION_DAYS)[number];
 export type StoragePurpose = 'reference' | 'share';
+export const STORAGE_REGIONS = ['cn', 'ap'] as const;
+export type StorageRegion = (typeof STORAGE_REGIONS)[number];
 
 const DAY_MS = 86_400_000;
 const SINGLE_UPLOAD_MAX_BYTES = 16 * 1024 * 1024;
@@ -25,6 +27,7 @@ const PRESIGN_EXPIRES_SECONDS = 900;
 export const storageRequestKeySchema = z.string().regex(/^[A-Za-z0-9_.:-]{1,200}$/);
 export const storageOwnerKeySchema = z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/);
 export const storageRetentionSchema = z.union([z.literal(7), z.literal(15), z.literal(30)]).default(7);
+export const storageRegionSchema = z.enum(STORAGE_REGIONS).default('cn');
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 const md5Base64Schema = z
   .string()
@@ -35,6 +38,7 @@ export const createUploadSchema = z
   .object({
     requestKey: storageRequestKeySchema,
     ownerKey: storageOwnerKeySchema,
+    region: storageRegionSchema,
     purpose: z.enum(['reference', 'share']).default('reference'),
     retentionDays: storageRetentionSchema,
     sha256: sha256Schema,
@@ -56,6 +60,7 @@ export const createUploadSchema = z
 export const lookupObjectSchema = z
   .object({
     ownerKey: storageOwnerKeySchema,
+    region: storageRegionSchema,
     purpose: z.enum(['reference', 'share']).default('reference'),
     retentionDays: storageRetentionSchema,
     sha256: sha256Schema,
@@ -107,13 +112,21 @@ export const renewObjectSchema = z
   .object({
     requestKey: storageRequestKeySchema,
     ownerKey: storageOwnerKeySchema,
+    region: storageRegionSchema.optional(),
     objectKey: z.string().trim().min(1).max(1024),
     retentionDays: storageRetentionSchema,
   })
   .strict();
 
-export interface StudioStorageOptions {
+export interface StudioStorageRegionConfig {
   storage: ManagedTosStorage;
+  keyPrefix?: string;
+}
+
+export interface StudioStorageOptions {
+  regions?: Partial<Record<StorageRegion, StudioStorageRegionConfig>>;
+  defaultRegion?: StorageRegion;
+  storage?: ManagedTosStorage;
   keyPrefix?: string;
   clock?: () => number;
 }
@@ -122,6 +135,7 @@ type UploadRow = {
   id: string;
   request_key: string;
   owner_key: string;
+  storage_region: StorageRegion;
   purpose: StoragePurpose;
   retention_days: StorageRetentionDays;
   status: 'pending' | 'active' | 'failed';
@@ -147,6 +161,7 @@ type UploadRow = {
 type RenewRow = {
   request_key: string;
   owner_key: string;
+  storage_region: StorageRegion;
   object_key: string;
   retention_days: StorageRetentionDays;
   url: string;
@@ -159,6 +174,7 @@ export interface PublicUploadRecord {
   id: string;
   status: 'pending' | 'active' | 'failed';
   reused?: boolean;
+  region: StorageRegion;
   mode: 'single' | 'multipart';
   purpose: StoragePurpose;
   retentionDays: StorageRetentionDays;
@@ -176,28 +192,65 @@ export interface PublicUploadRecord {
   error?: { code: string; message: string; providerTerminal?: boolean };
 }
 
-export function storageOptionsFromEnv(env = process.env): StudioStorageOptions | undefined {
-  const bucket = env.SYSTEM_STORAGE_TOS_BUCKET?.trim();
+function readRegionFromEnv(
+  env: NodeJS.ProcessEnv,
+  code: StorageRegion,
+  fallbackLegacy: boolean,
+): StudioStorageRegionConfig | undefined {
+  const tag = code.toUpperCase();
+  const pick = (suffix: string, defaultVal = '') => {
+    const specific = env[`SYSTEM_STORAGE_TOS_${tag}_${suffix}`]?.trim();
+    if (specific) return specific;
+    if (fallbackLegacy) {
+      const legacy = env[`SYSTEM_STORAGE_TOS_${suffix}`]?.trim();
+      if (legacy) return legacy;
+    }
+    return defaultVal;
+  };
+  const bucket = pick('BUCKET');
   if (!bucket) return undefined;
-  const region = env.SYSTEM_STORAGE_TOS_REGION?.trim() || 'cn-beijing';
-  const endpoint = env.SYSTEM_STORAGE_TOS_ENDPOINT?.trim() || `https://tos-${region}.volces.com`;
-  const accessKeyId = env.SYSTEM_STORAGE_TOS_ACCESS_KEY_ID?.trim() || '';
-  const accessKeySecret = env.SYSTEM_STORAGE_TOS_ACCESS_KEY_SECRET?.trim() || '';
+  const defaultTosRegion = code === 'ap' ? 'ap-southeast-1' : 'cn-beijing';
+  const region = pick('REGION', defaultTosRegion);
+  const endpoint = pick('ENDPOINT', `https://tos-${region}.volces.com`);
+  const accessKeyId =
+    env[`SYSTEM_STORAGE_TOS_${tag}_ACCESS_KEY_ID`]?.trim() ||
+    env.SYSTEM_STORAGE_TOS_ACCESS_KEY_ID?.trim() ||
+    '';
+  const accessKeySecret =
+    env[`SYSTEM_STORAGE_TOS_${tag}_ACCESS_KEY_SECRET`]?.trim() ||
+    env.SYSTEM_STORAGE_TOS_ACCESS_KEY_SECRET?.trim() ||
+    '';
   if (!accessKeyId || !accessKeySecret) {
-    throw new Error('SYSTEM_STORAGE_TOS_ACCESS_KEY_ID and SYSTEM_STORAGE_TOS_ACCESS_KEY_SECRET are required when SYSTEM_STORAGE_TOS_BUCKET is set');
+    throw new Error(
+      `SYSTEM_STORAGE_TOS_${tag}_ACCESS_KEY_ID and SYSTEM_STORAGE_TOS_${tag}_ACCESS_KEY_SECRET are required when SYSTEM_STORAGE_TOS_${tag}_BUCKET is set`,
+    );
   }
-  const keyPrefix = (env.SYSTEM_STORAGE_TOS_KEY_PREFIX ?? 'studio-storage').replace(/^\/+|\/+$/g, '');
+  const keyPrefix = pick('KEY_PREFIX', 'studio-storage').replace(/^\/+|\/+$/g, '');
+  const publicBaseUrl = pick('PUBLIC_BASE_URL');
+  const publicReadRaw =
+    env[`SYSTEM_STORAGE_TOS_${tag}_PUBLIC_READ`] ??
+    (fallbackLegacy ? env.SYSTEM_STORAGE_TOS_PUBLIC_READ : undefined);
   const storage = new VolcTosStorage({
     bucket,
     region,
     endpoint,
     accessKeyId,
     accessKeySecret,
-    publicBaseUrl: env.SYSTEM_STORAGE_TOS_PUBLIC_BASE_URL,
+    publicBaseUrl: publicBaseUrl || undefined,
     keyPrefix,
-    publicRead: env.SYSTEM_STORAGE_TOS_PUBLIC_READ !== 'false',
+    publicRead: publicReadRaw !== 'false',
   });
   return { storage, keyPrefix };
+}
+
+export function storageOptionsFromEnv(env = process.env): StudioStorageOptions | undefined {
+  const cn = readRegionFromEnv(env, 'cn', true);
+  const ap = readRegionFromEnv(env, 'ap', false);
+  const regions: Partial<Record<StorageRegion, StudioStorageRegionConfig>> = {};
+  if (cn) regions.cn = cn;
+  if (ap) regions.ap = ap;
+  if (!cn && !ap) return undefined;
+  return { regions, defaultRegion: cn ? 'cn' : 'ap' };
 }
 
 function safeFileName(value: string): string {
@@ -217,22 +270,56 @@ function ownerHash(ownerKey: string): string {
   return createHash('sha256').update(ownerKey).digest('hex').slice(0, 16);
 }
 
+function ensureColumn(db: Database.Database, table: string, column: string, definition: string): void {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (!columns.some(col => col.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
 export class StudioStorageService {
   readonly #db: Database.Database;
-  readonly #storage: ManagedTosStorage;
-  readonly #keyPrefix: string;
+  readonly #regions: Map<StorageRegion, { storage: ManagedTosStorage; keyPrefix: string }>;
+  readonly #defaultRegion: StorageRegion;
   readonly #clock: () => number;
 
   constructor(db: Database.Database, options: StudioStorageOptions) {
     this.#db = db;
-    this.#storage = options.storage;
-    this.#keyPrefix = (options.keyPrefix ?? 'studio-storage').replace(/^\/+|\/+$/g, '');
     this.#clock = options.clock ?? Date.now;
+    this.#regions = new Map();
+    if (options.regions) {
+      for (const region of STORAGE_REGIONS) {
+        const entry = options.regions[region];
+        if (entry) {
+          this.#regions.set(region, {
+            storage: entry.storage,
+            keyPrefix: (entry.keyPrefix ?? 'studio-storage').replace(/^\/+|\/+$/g, ''),
+          });
+        }
+      }
+    }
+    if (this.#regions.size === 0 && options.storage) {
+      this.#regions.set('cn', {
+        storage: options.storage,
+        keyPrefix: (options.keyPrefix ?? 'studio-storage').replace(/^\/+|\/+$/g, ''),
+      });
+    }
+    if (this.#regions.size === 0) {
+      throw new Error('StudioStorageService requires at least one configured storage region');
+    }
+    this.#defaultRegion =
+      options.defaultRegion && this.#regions.has(options.defaultRegion)
+        ? options.defaultRegion
+        : this.#regions.has('cn')
+          ? 'cn'
+          : ([...this.#regions.keys()][0]!);
+
     this.#db.exec(`
       CREATE TABLE IF NOT EXISTS studio_storage_uploads (
         id TEXT PRIMARY KEY,
         request_key TEXT NOT NULL UNIQUE,
         owner_key TEXT NOT NULL,
+        storage_region TEXT NOT NULL DEFAULT 'cn',
         purpose TEXT NOT NULL,
         retention_days INTEGER NOT NULL,
         status TEXT NOT NULL,
@@ -254,13 +341,10 @@ export class StudioStorageService {
         error_message TEXT,
         provider_terminal INTEGER NOT NULL DEFAULT 0
       );
-      CREATE INDEX IF NOT EXISTS idx_studio_storage_dedupe
-        ON studio_storage_uploads(owner_key, purpose, retention_days, sha256, size, status, expires_at);
-      CREATE INDEX IF NOT EXISTS idx_studio_storage_owner_object
-        ON studio_storage_uploads(owner_key, object_key);
       CREATE TABLE IF NOT EXISTS studio_storage_renews (
         request_key TEXT PRIMARY KEY,
         owner_key TEXT NOT NULL,
+        storage_region TEXT NOT NULL DEFAULT 'cn',
         object_key TEXT NOT NULL,
         retention_days INTEGER NOT NULL,
         url TEXT NOT NULL,
@@ -269,9 +353,42 @@ export class StudioStorageService {
         created_at INTEGER NOT NULL
       );
     `);
+    ensureColumn(this.#db, 'studio_storage_uploads', 'storage_region', "TEXT NOT NULL DEFAULT 'cn'");
+    ensureColumn(this.#db, 'studio_storage_renews', 'storage_region', "TEXT NOT NULL DEFAULT 'cn'");
+    this.#db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_studio_storage_dedupe_region
+        ON studio_storage_uploads(owner_key, storage_region, purpose, retention_days, sha256, size, status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_studio_storage_owner_object
+        ON studio_storage_uploads(owner_key, object_key);
+    `);
+  }
+
+  availableRegions(): { regions: StorageRegion[]; defaultRegion: StorageRegion } {
+    return {
+      regions: STORAGE_REGIONS.filter(region => this.#regions.has(region)),
+      defaultRegion: this.#defaultRegion,
+    };
+  }
+
+  private resolveRegion(region?: StorageRegion): {
+    region: StorageRegion;
+    storage: ManagedTosStorage;
+    keyPrefix: string;
+  } {
+    const selected = region ?? this.#defaultRegion;
+    const target = this.#regions.get(selected);
+    if (!target) {
+      throw new SystemError(
+        400,
+        'STORAGE_REGION_UNAVAILABLE',
+        `Storage region "${selected}" is not configured on this server`,
+      );
+    }
+    return { region: selected, ...target };
   }
 
   private buildObjectKey(
+    keyPrefix: string,
     purpose: StoragePurpose,
     retentionDays: StorageRetentionDays,
     ownerKey: string,
@@ -281,7 +398,7 @@ export class StudioStorageService {
   ): string {
     const date = new Date(now).toISOString().slice(0, 10);
     const segments = [
-      ...(this.#keyPrefix ? [this.#keyPrefix] : []),
+      ...(keyPrefix ? [keyPrefix] : []),
       `ttl-${retentionDays}d`,
       purpose,
       ownerHash(ownerKey),
@@ -296,9 +413,10 @@ export class StudioStorageService {
   }
 
   private project(row: UploadRow, extra?: Partial<PublicUploadRecord>): PublicUploadRecord {
-    const base: PublicUploadRecord = {
+    return {
       id: row.id,
       status: row.status,
+      region: row.storage_region || 'cn',
       mode: row.mode,
       purpose: row.purpose,
       retentionDays: row.retention_days,
@@ -322,11 +440,11 @@ export class StudioStorageService {
         : {}),
       ...(extra ?? {}),
     };
-    return base;
   }
 
   private freshSingleTarget(row: UploadRow): PresignedUploadTarget {
-    return this.#storage.presignPut({
+    const { storage } = this.resolveRegion(row.storage_region || 'cn');
+    return storage.presignPut({
       key: row.object_key,
       size: row.size,
       contentType: row.mime,
@@ -339,17 +457,19 @@ export class StudioStorageService {
   }
 
   async lookupReusable(input: z.infer<typeof lookupObjectSchema>): Promise<PublicUploadRecord | null> {
+    const { region, storage } = this.resolveRegion(input.region);
     const now = this.#clock();
     const minExpiresAt = now + this.reuseMinRemainingMs(input.retentionDays);
     const candidate = this.#db
       .prepare(
         `SELECT * FROM studio_storage_uploads
-         WHERE owner_key = ? AND purpose = ? AND retention_days = ? AND sha256 = ? AND size = ?
+         WHERE owner_key = ? AND storage_region = ? AND purpose = ? AND retention_days = ? AND sha256 = ? AND size = ?
            AND status = 'active' AND expires_at > ?
          ORDER BY expires_at DESC LIMIT 1`,
       )
       .get(
         input.ownerKey,
+        region,
         input.purpose,
         input.retentionDays,
         input.sha256,
@@ -357,7 +477,7 @@ export class StudioStorageService {
         minExpiresAt,
       ) as UploadRow | undefined;
     if (!candidate) return null;
-    const head = await this.#storage.head(candidate.object_key);
+    const head = await storage.head(candidate.object_key);
     if (!head || head.size !== candidate.size) return null;
     return this.project(candidate, { reused: true });
   }
@@ -365,12 +485,14 @@ export class StudioStorageService {
   async createUpload(
     input: z.infer<typeof createUploadSchema>,
   ): Promise<{ created: boolean; upload: PublicUploadRecord }> {
+    const { region, storage, keyPrefix } = this.resolveRegion(input.region);
     const existing = this.#db
       .prepare('SELECT * FROM studio_storage_uploads WHERE request_key = ?')
       .get(input.requestKey) as UploadRow | undefined;
     if (existing) {
       if (
         existing.owner_key !== input.ownerKey ||
+        (existing.storage_region || 'cn') !== region ||
         existing.purpose !== input.purpose ||
         existing.retention_days !== input.retentionDays ||
         existing.sha256 !== input.sha256 ||
@@ -382,7 +504,7 @@ export class StudioStorageService {
       if (existing.status === 'pending') {
         if (existing.mode === 'single') extra.uploadTarget = this.freshSingleTarget(existing);
         else if (existing.tos_upload_id) {
-          extra.uploadedParts = await this.#storage.listParts(existing.object_key, existing.tos_upload_id);
+          extra.uploadedParts = await storage.listParts(existing.object_key, existing.tos_upload_id);
         }
       }
       return { created: false, upload: this.project(existing, extra) };
@@ -390,6 +512,7 @@ export class StudioStorageService {
 
     const reusable = await this.lookupReusable({
       ownerKey: input.ownerKey,
+      region,
       purpose: input.purpose,
       retentionDays: input.retentionDays,
       sha256: input.sha256,
@@ -404,6 +527,7 @@ export class StudioStorageService {
     const expiresAt = now + input.retentionDays * DAY_MS;
     const expireAtIso = new Date(expiresAt).toISOString();
     const objectKey = this.buildObjectKey(
+      keyPrefix,
       input.purpose,
       input.retentionDays,
       input.ownerKey,
@@ -411,7 +535,7 @@ export class StudioStorageService {
       input.filename,
       now,
     );
-    const url = this.#storage.publicUrl(objectKey);
+    const url = storage.publicUrl(objectKey);
     const useMultipart = input.multipart === true || input.size > SINGLE_UPLOAD_MAX_BYTES;
     const mode: 'single' | 'multipart' = useMultipart ? 'multipart' : 'single';
     let tosUploadId: string | null = null;
@@ -429,7 +553,7 @@ export class StudioStorageService {
       if (totalParts > 10_000) {
         throw new SystemError(400, 'STORAGE_FILE_TOO_LARGE', 'File exceeds maximum multipart part limit');
       }
-      const initiated = await this.#storage.createMultipartUpload({
+      const initiated = await storage.createMultipartUpload({
         key: objectKey,
         contentType: input.mime,
         sha256: input.sha256,
@@ -438,7 +562,7 @@ export class StudioStorageService {
       });
       tosUploadId = initiated.uploadId;
     } else {
-      uploadTarget = this.#storage.presignPut({
+      uploadTarget = storage.presignPut({
         key: objectKey,
         size: input.size,
         contentType: input.mime,
@@ -454,6 +578,7 @@ export class StudioStorageService {
       id,
       request_key: input.requestKey,
       owner_key: input.ownerKey,
+      storage_region: region,
       purpose: input.purpose,
       retention_days: input.retentionDays,
       status: 'pending',
@@ -480,11 +605,11 @@ export class StudioStorageService {
       this.#db
         .prepare(
           `INSERT INTO studio_storage_uploads (
-            id, request_key, owner_key, purpose, retention_days, status, mode, object_key, url,
+            id, request_key, owner_key, storage_region, purpose, retention_days, status, mode, object_key, url,
             sha256, size, content_md5, mime, filename, tos_upload_id, part_size, total_parts,
             created_at, updated_at, expires_at, error_code, error_message, provider_terminal
           ) VALUES (
-            @id, @request_key, @owner_key, @purpose, @retention_days, @status, @mode, @object_key, @url,
+            @id, @request_key, @owner_key, @storage_region, @purpose, @retention_days, @status, @mode, @object_key, @url,
             @sha256, @size, @content_md5, @mime, @filename, @tos_upload_id, @part_size, @total_parts,
             @created_at, @updated_at, @expires_at, @error_code, @error_message, @provider_terminal
           )`,
@@ -492,7 +617,7 @@ export class StudioStorageService {
         .run(row);
     } catch (error) {
       if (tosUploadId) {
-        await this.#storage.abortMultipartUpload(objectKey, tosUploadId).catch(() => {});
+        await storage.abortMultipartUpload(objectKey, tosUploadId).catch(() => {});
       }
       const raced = this.#db
         .prepare('SELECT * FROM studio_storage_uploads WHERE request_key = ?')
@@ -500,6 +625,7 @@ export class StudioStorageService {
       if (raced) {
         if (
           raced.owner_key !== input.ownerKey ||
+          (raced.storage_region || 'cn') !== region ||
           raced.purpose !== input.purpose ||
           raced.retention_days !== input.retentionDays ||
           raced.sha256 !== input.sha256 ||
@@ -509,7 +635,12 @@ export class StudioStorageService {
         }
         return {
           created: false,
-          upload: this.project(raced, raced.status === 'pending' && raced.mode === 'single' ? { uploadTarget: this.freshSingleTarget(raced) } : undefined),
+          upload: this.project(
+            raced,
+            raced.status === 'pending' && raced.mode === 'single'
+              ? { uploadTarget: this.freshSingleTarget(raced) }
+              : undefined,
+          ),
         };
       }
       throw error;
@@ -537,11 +668,12 @@ export class StudioStorageService {
 
   async getUpload(id: string, ownerKey?: string): Promise<PublicUploadRecord> {
     const row = this.requireRow(id, ownerKey);
+    const { storage } = this.resolveRegion(row.storage_region || 'cn');
     const extra: Partial<PublicUploadRecord> = {};
     if (row.status === 'pending') {
       if (row.mode === 'single') extra.uploadTarget = this.freshSingleTarget(row);
       else if (row.tos_upload_id) {
-        extra.uploadedParts = await this.#storage.listParts(row.object_key, row.tos_upload_id);
+        extra.uploadedParts = await storage.listParts(row.object_key, row.tos_upload_id);
       }
     }
     return this.project(row, extra);
@@ -560,6 +692,7 @@ export class StudioStorageService {
     input: z.infer<typeof signPartsSchema>,
   ): Promise<{
     id: string;
+    region: StorageRegion;
     partSize: number;
     totalParts: number;
     parts: Array<{ partNumber: number; expectedLength: number } & PresignedUploadTarget>;
@@ -568,6 +701,7 @@ export class StudioStorageService {
     if (row.status !== 'pending' || row.mode !== 'multipart' || !row.tos_upload_id || !row.part_size || !row.total_parts) {
       throw new SystemError(409, 'STORAGE_MULTIPART_UNAVAILABLE', 'Upload is not an active multipart upload');
     }
+    const { region, storage } = this.resolveRegion(row.storage_region || 'cn');
     const seen = new Set<number>();
     const signed: Array<{ partNumber: number; expectedLength: number } & PresignedUploadTarget> = [];
     for (const item of input.parts) {
@@ -580,7 +714,7 @@ export class StudioStorageService {
         item.partNumber === row.total_parts
           ? row.size - (row.total_parts - 1) * row.part_size
           : row.part_size;
-      const target = this.#storage.presignUploadPart({
+      const target = storage.presignUploadPart({
         key: row.object_key,
         uploadId: row.tos_upload_id,
         partNumber: item.partNumber,
@@ -592,6 +726,7 @@ export class StudioStorageService {
     }
     return {
       id: row.id,
+      region,
       partSize: row.part_size,
       totalParts: row.total_parts,
       parts: signed,
@@ -600,17 +735,15 @@ export class StudioStorageService {
 
   async completeUpload(id: string, input: z.infer<typeof completeUploadSchema>): Promise<PublicUploadRecord> {
     const row = this.requireRow(id, input.ownerKey);
-    if (row.status === 'active') return this.project(row);
-    if (row.status === 'failed') {
-      return this.project(row);
-    }
+    if (row.status === 'active' || row.status === 'failed') return this.project(row);
+    const { storage } = this.resolveRegion(row.storage_region || 'cn');
     if (row.mode === 'multipart') {
       if (!row.tos_upload_id || !row.total_parts) {
         throw new SystemError(500, 'STORAGE_MULTIPART_STATE_INVALID', 'Multipart upload metadata is missing');
       }
       let parts = input.parts ?? [];
       if (parts.length === 0) {
-        const listed = await this.#storage.listParts(row.object_key, row.tos_upload_id);
+        const listed = await storage.listParts(row.object_key, row.tos_upload_id);
         parts = listed.map(item => ({ partNumber: item.partNumber, etag: item.etag }));
       }
       const unique = new Map<number, string>();
@@ -623,10 +756,9 @@ export class StudioStorageService {
       if (unique.size !== row.total_parts) {
         throw new SystemError(409, 'STORAGE_PARTS_INCOMPLETE', 'Not all parts have been uploaded');
       }
-      // If object was already completed by a racing request, HeadObject succeeds even if uploadId is gone.
-      const preHead = await this.#storage.head(row.object_key);
+      const preHead = await storage.head(row.object_key);
       if (!preHead) {
-        await this.#storage.completeMultipartUpload(
+        await storage.completeMultipartUpload(
           row.object_key,
           row.tos_upload_id,
           [...unique.entries()].map(([partNumber, etag]) => ({ partNumber, etag })),
@@ -634,13 +766,13 @@ export class StudioStorageService {
       }
     }
 
-    const head = await this.#storage.head(row.object_key);
+    const head = await storage.head(row.object_key);
     if (!head) {
       throw new SystemError(409, 'STORAGE_OBJECT_NOT_UPLOADED', 'Uploaded object was not found in TOS');
     }
     const now = this.#clock();
     if (head.size !== row.size) {
-      await this.#storage.delete(row.object_key).catch(() => {});
+      await storage.delete(row.object_key).catch(() => {});
       this.#db
         .prepare(
           `UPDATE studio_storage_uploads
@@ -664,10 +796,10 @@ export class StudioStorageService {
 
   async abortUpload(id: string, input: z.infer<typeof ownerCheckSchema>): Promise<PublicUploadRecord> {
     const row = this.requireRow(id, input.ownerKey);
-    if (row.status === 'active') return this.project(row);
-    if (row.status === 'failed') return this.project(row);
+    if (row.status === 'active' || row.status === 'failed') return this.project(row);
+    const { storage } = this.resolveRegion(row.storage_region || 'cn');
 
-    const head = await this.#storage.head(row.object_key);
+    const head = await storage.head(row.object_key);
     const now = this.#clock();
     if (head && head.size === row.size) {
       const expiresAt = now + row.retention_days * DAY_MS;
@@ -681,10 +813,10 @@ export class StudioStorageService {
       return this.project(this.requireRow(row.id));
     }
     if (head) {
-      await this.#storage.delete(row.object_key).catch(() => {});
+      await storage.delete(row.object_key).catch(() => {});
     }
     if (row.mode === 'multipart' && row.tos_upload_id) {
-      await this.#storage.abortMultipartUpload(row.object_key, row.tos_upload_id);
+      await storage.abortMultipartUpload(row.object_key, row.tos_upload_id);
     }
     this.#db
       .prepare(
@@ -696,7 +828,12 @@ export class StudioStorageService {
     return this.project(this.requireRow(row.id));
   }
 
-  async inspectObjectForRenew(ownerKey: string, objectKey: string): Promise<{
+  async inspectObjectForRenew(
+    ownerKey: string,
+    objectKey: string,
+    requestedRegion?: StorageRegion,
+  ): Promise<{
+    region: StorageRegion;
     objectKey: string;
     url: string;
     size: number;
@@ -707,17 +844,29 @@ export class StudioStorageService {
     if (!validObjectKey(objectKey)) {
       throw new SystemError(400, 'STORAGE_KEY_INVALID', 'Invalid storage object key');
     }
-    const row = this.#db
-      .prepare('SELECT * FROM studio_storage_uploads WHERE owner_key = ? AND object_key = ? ORDER BY created_at DESC LIMIT 1')
-      .get(ownerKey, objectKey) as UploadRow | undefined;
+    const row = (
+      requestedRegion
+        ? this.#db
+            .prepare(
+              'SELECT * FROM studio_storage_uploads WHERE owner_key = ? AND object_key = ? AND storage_region = ? ORDER BY created_at DESC LIMIT 1',
+            )
+            .get(ownerKey, objectKey, requestedRegion)
+        : this.#db
+            .prepare(
+              'SELECT * FROM studio_storage_uploads WHERE owner_key = ? AND object_key = ? ORDER BY created_at DESC LIMIT 1',
+            )
+            .get(ownerKey, objectKey)
+    ) as UploadRow | undefined;
     if (!row) {
       throw new SystemError(404, 'STORAGE_OBJECT_NOT_FOUND', 'Storage object was not found for this owner');
     }
-    const head = await this.#storage.head(objectKey);
+    const { region, storage } = this.resolveRegion(row.storage_region || 'cn');
+    const head = await storage.head(objectKey);
     if (!head) {
       throw new SystemError(404, 'STORAGE_OBJECT_NOT_FOUND', 'Stored object no longer exists in TOS');
     }
     return {
+      region,
       objectKey: row.object_key,
       url: row.url,
       size: head.size,
@@ -729,6 +878,7 @@ export class StudioStorageService {
 
   async renewObject(input: z.infer<typeof renewObjectSchema>): Promise<{
     requestKey: string;
+    region: StorageRegion;
     objectKey: string;
     url: string;
     size: number;
@@ -744,6 +894,7 @@ export class StudioStorageService {
       }
       return {
         requestKey: existing.request_key,
+        region: existing.storage_region || 'cn',
         objectKey: existing.object_key,
         url: existing.url,
         size: existing.size,
@@ -752,14 +903,14 @@ export class StudioStorageService {
       };
     }
 
-    const inspected = await this.inspectObjectForRenew(input.ownerKey, input.objectKey);
-    // In-place TOS CopyObject refreshes LastModified under the existing TTL prefix.
+    const inspected = await this.inspectObjectForRenew(input.ownerKey, input.objectKey, input.region);
+    const { storage } = this.resolveRegion(inspected.region);
     const effectiveDays = inspected.retentionDays;
     const now = this.#clock();
     const expiresAt = now + effectiveDays * DAY_MS;
     const expireAtIso = new Date(expiresAt).toISOString();
 
-    await this.#storage.copyInPlace({
+    await storage.copyInPlace({
       key: inspected.objectKey,
       contentType: inspected.mime,
       sha256: inspected.sha256,
@@ -771,12 +922,13 @@ export class StudioStorageService {
       this.#db
         .prepare(
           `INSERT INTO studio_storage_renews (
-            request_key, owner_key, object_key, retention_days, url, size, expires_at, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            request_key, owner_key, storage_region, object_key, retention_days, url, size, expires_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.requestKey,
           input.ownerKey,
+          inspected.region,
           inspected.objectKey,
           effectiveDays,
           inspected.url,
@@ -788,13 +940,14 @@ export class StudioStorageService {
         .prepare(
           `UPDATE studio_storage_uploads
            SET updated_at = ?, expires_at = ?
-           WHERE owner_key = ? AND object_key = ?`,
+           WHERE owner_key = ? AND object_key = ? AND storage_region = ?`,
         )
-        .run(now, expiresAt, input.ownerKey, inspected.objectKey);
+        .run(now, expiresAt, input.ownerKey, inspected.objectKey, inspected.region);
     })();
 
     return {
       requestKey: input.requestKey,
+      region: inspected.region,
       objectKey: inspected.objectKey,
       url: inspected.url,
       size: inspected.size,
